@@ -10,14 +10,14 @@ multipart/form-data 的 file 字段：16bit PCM WAV（或 Ogg Opus），单/双�
 send_audio 只把 PCM 追加进内存，stop() 时拼 WAV 一次上传 —— 因此没有
 interim 预览，识别结果在松手后 1~3s 一次返回。
 """
-import http.client
 import json
 import logging
 import ssl
 import struct
 import threading
+import urllib.error
+import urllib.request
 import uuid
-from urllib.parse import urlsplit
 
 log = logging.getLogger("asr-deepseek")
 
@@ -40,6 +40,22 @@ def _ssl_ctx():
             c.verify_mode = ssl.CERT_NONE
             _ctx = c
         return _ctx
+
+_opener_obj = None
+_opener_lock = threading.Lock()
+
+
+def _opener():
+    """走环境里的 https_proxy（http.client 不读代理变量，公司网直连 443 会黑洞）。
+    CERT_NONE 与 llm_polish 一致：兼容内网 HTTPS 拦截的自签证书。"""
+    global _opener_obj
+    if _opener_obj is None:
+        with _opener_lock:
+            if _opener_obj is None:
+                _opener_obj = urllib.request.build_opener(
+                    urllib.request.ProxyHandler(),
+                    urllib.request.HTTPSHandler(context=_ssl_ctx()))
+    return _opener_obj
 
 
 def _wav(pcm, sample_rate, sample_width=2):
@@ -124,19 +140,16 @@ class DeepSeekASR:
     # ── 上传 ──
     def _transcribe(self, pcm):
         body, ctype = _multipart(_wav(pcm, self.sample_rate, self.sample_width))
-        u = urlsplit(self.endpoint)
-        conn = http.client.HTTPSConnection(u.hostname, u.port or 443,
-                                           timeout=HTTP_TIMEOUT, context=_ssl_ctx())
+        req = urllib.request.Request(
+            self.endpoint, data=body, method="POST",
+            headers={"Authorization": "Bearer " + self.api_key,
+                     "Content-Type": ctype,
+                     "Content-Length": str(len(body))})
         try:
-            conn.request("POST", u.path or "/", body=body,
-                         headers={"Authorization": "Bearer " + self.api_key,
-                                  "Content-Type": ctype,
-                                  "Content-Length": str(len(body))})
-            resp = conn.getresponse()
-            raw = resp.read()
-            status = resp.status
-        finally:
-            conn.close()
+            with _opener().open(req, timeout=HTTP_TIMEOUT) as resp:
+                status, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            status, raw = e.code, e.read()
         try:
             obj = json.loads(raw.decode("utf-8", "replace"))
         except Exception:

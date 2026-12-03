@@ -73,13 +73,15 @@ def record_history(orig, text, polished=False, fallback=False, ms=0):
 BUF_MAX = 40   # 队列上限：40×200ms ≈ 8s，覆盖握手慢到 5~7s 的时段（今天实测 5.7s）；预热流空闲时也入队，必须有界
 RECOVER_MIN_MS = 1000   # 松手补发门槛：缓存 ≥1s 才补（更短多半是误触，出噪声字更烦）
 ASR_WAIT_SEC = 12       # stop 等握手挂上 ASR 的上限（connect open_timeout=10 + 余量）
+ASR_STOP_WAIT = 20      # asr.stop 的硬上限：网络黑洞时底层 HTTP 超时会叠加多个地址，必须自己兜底
 
 
 # ── 录音：parec → 200ms 分片 → 路由到当前 ASR ──────────────
 class Recorder(threading.Thread):
     def __init__(self, sample_rate, chunk_bytes, device="default",
                  silence_timeout_sec=0, on_silence=None, rms_threshold=300,
-                 silence_after_input_sec=0, on_rms=None, on_send_fail=None):
+                 silence_after_input_sec=0, on_rms=None, on_send_fail=None,
+                 on_died=None):
         super().__init__(daemon=True, name="recorder")
         self.sample_rate = sample_rate
         self.chunk_bytes = chunk_bytes
@@ -94,6 +96,7 @@ class Recorder(threading.Thread):
         self.silence_after_input_sec = silence_after_input_sec
         self.on_rms = on_rms          # 每 chunk 回调 RMS（浮窗声波动画用）
         self.on_send_fail = on_send_fail   # 发送线程发现连接已断时回调（触发续接）
+        self.on_died = on_died         # parec 意外退出回调（无回调则录音永远挂住）
         self._fail_fired = False
         self._silence_ms = 0
         self._heard_speech = False   # 是否已识别到有声（说过话后放宽静音阈值）
@@ -953,7 +956,7 @@ class VoiceIMEService:
             session.switching = True
         try:
             try:
-                finals = old_asr.stop(timeout=5)      # 旧会话收尾（0.6s 内）
+                finals = self._stop_asr_bounded(old_asr)   # 旧会话收尾（正常 0.6s 内）
                 if getattr(old_asr, "_error", None):
                     log.warning("ASR 错误（服务端返回）: %s", old_asr._error)
             except Exception as e:
@@ -1030,6 +1033,29 @@ class VoiceIMEService:
             with session.lock:
                 session.switching = False
 
+    @staticmethod
+    def _stop_asr_bounded(asr, timeout=ASR_STOP_WAIT):
+        """有界地等 asr.stop()：网络黑洞直连时底层 HTTP 超时会按地址数叠加，
+        单纯靠它自身 timeout 可能卡住几分钟，期间 stopping=True 会让之后每次
+        start 都被拒（浮窗不出现、快捷键失效）。超时就放弃本轮结果。"""
+        box = {}
+
+        def run():
+            try:
+                box["finals"] = asr.stop(timeout=timeout)
+            except Exception as e:
+                box["err"] = e
+
+        t = threading.Thread(target=run, daemon=True, name="asr-stop")
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            log.warning("ASR 收尾超过 %ds 未返回，放弃本轮结果", timeout)
+            return []
+        if "err" in box:
+            log.warning("ASR 收尾异常: %s", box["err"])
+        return box.get("finals") or []
+
     def stop_session(self, session, gen=None, beep=True, drop=False):
         """停止录音并提交剩余文本；drop=True 时丢弃剩余（不提交，focus_lost_stop 自动停用）"""
         with session.lock:
@@ -1075,81 +1101,83 @@ class VoiceIMEService:
             if self._rec_count > 0:
                 self._rec_count -= 1
         self._tray_state()
-        if rec:
-            rec.flush_pending()    # 队列发完（原 stop_and_drain 的收尾语义）
-            if rec is self._warm:
-                rec.idle()         # 预热流常驻：回空闲态，不杀进程
+        try:
+            if rec:
+                rec.flush_pending()    # 队列发完（原 stop_and_drain 的收尾语义）
+                if rec is self._warm:
+                    rec.idle()         # 预热流常驻：回空闲态，不杀进程
+                else:
+                    rec.stop_and_drain()
+            self._osd_send({"type": "stop"})
+            finals = self._stop_asr_bounded(asr) if asr else []
+            if asr is not None and getattr(asr, "_error", None):
+                log.warning("ASR 错误（服务端返回）: %s", asr._error)
+                if getattr(asr, "is_nonstream", False):
+                    # 非流式是松手后一次性请求：失败时没有任何文本，必须让用户看见
+                    self._osd_send({"type": "error", "text": str(asr._error)})
+            # asr.stop() 阻塞期间 recv 线程仍可能处理迟到 final 并调 on_final；此时
+            # stopping=True 已挡掉即时提交。但 committed 必须读 asr.stop 返回后的最新值：
+            # 若在 stop 前读（旧值），on_final 已提交的句会被 remaining 再次覆盖 → 重复
+            with session.lock:
+                committed = session.committed
+            if drop:
+                # 焦点已切换：剩余内容丢弃（完整句已由 on_final 即时提交进原窗口），
+                # 避免提交到切走后的新窗口
+                log.info("focus_lost_stop：丢弃剩余 %d 条（已即时提交 %d 句）",
+                         len(finals) - committed, committed)
+                if session.drafting:
+                    # 草稿模式无窗口焦点问题：未 final 的剩余也进草稿，不丢内容
+                    rem_drop = "".join(finals[committed:]).strip()
+                    if rem_drop:
+                        self._draft_send({"type": "text", "mode": "final", "text": rem_drop})
+                session.send({"type": "preedit", "text": ""})
+                session.send({"type": "done", "ok": False})
+                return True
+            text = "".join(finals).strip()
+            log.info("识别结果: %r (已即时提交 %d 句)", text, committed)
+            remaining = finals[committed:]
+            rem_text = "".join(remaining).strip()
+            if not finals:
+                # 服务端未返回 final（如刚起流即停止）：用累积 interim 兜底，避免丢字
+                rem_text = (session.last_interim_text or "").strip()
+                text = rem_text
+            session.last_interim_text = ""
+            if beep:
+                _play_beep(BEEP_STOP)
+            if rem_text:
+                if session.drafting:
+                    # 草稿模式：剩余文本进草稿（不上屏）
+                    self._draft_send({"type": "text", "mode": "final", "text": rem_text})
+                else:
+                    self._commit_text(session, rem_text)   # 自动润色开启时先润色再上屏
+                    # 等润色上屏后再发 done：done 会让引擎复位 recording，若先发，
+                    # 用户立刻开始下一轮录音时旧句会落到新窗口
+                    session.polish_idle.wait(timeout=llm_polish.DEFAULT_TIMEOUT + 3)
+            if clipboard_output:
+                session.polish_idle.wait(timeout=llm_polish.DEFAULT_TIMEOUT + 3)
+                with session.lock:
+                    clipboard_text = "".join(session.clipboard_parts).strip()
+                if clipboard_text:
+                    self._osd_send({"type": "clipboard", "text": clipboard_text,
+                                    "message": "已复制到剪贴板"})
+                    log.info("剪贴板结果: %r", clipboard_text)
+                session.send({"type": "preedit", "text": ""})
+                session.send({"type": "done", "ok": bool(clipboard_text)})
+            elif rem_text:
+                session.send({"type": "preedit", "text": ""})
+                session.send({"type": "done", "ok": True})
+            elif text:
+                session.send({"type": "preedit", "text": ""})
+                session.send({"type": "done", "ok": True})
             else:
-                rec.stop_and_drain()
-        self._osd_send({"type": "stop"})
-        finals = asr.stop(timeout=5) if asr else []
-        if asr is not None and getattr(asr, "_error", None):
-            log.warning("ASR 错误（服务端返回）: %s", asr._error)
-            if getattr(asr, "is_nonstream", False):
-                # 非流式是松手后一次性请求：失败时没有任何文本，必须让用户看见
-                self._osd_send({"type": "error", "text": str(asr._error)})
-        # asr.stop() 阻塞期间 recv 线程仍可能处理迟到 final 并调 on_final；此时
-        # stopping=True 已挡掉即时提交。但 committed 必须读 asr.stop 返回后的最新值：
-        # 若在 stop 前读（旧值），on_final 已提交的句会被 remaining 再次覆盖 → 重复
-        with session.lock:
-            committed = session.committed
-        if drop:
-            # 焦点已切换：剩余内容丢弃（完整句已由 on_final 即时提交进原窗口），
-            # 避免提交到切走后的新窗口
-            log.info("focus_lost_stop：丢弃剩余 %d 条（已即时提交 %d 句）",
-                     len(finals) - committed, committed)
-            if session.drafting:
-                # 草稿模式无窗口焦点问题：未 final 的剩余也进草稿，不丢内容
-                rem_drop = "".join(finals[committed:]).strip()
-                if rem_drop:
-                    self._draft_send({"type": "text", "mode": "final", "text": rem_drop})
-            session.send({"type": "preedit", "text": ""})
-            session.send({"type": "done", "ok": False})
+                session.send({"type": "preedit", "text": ""})
+                session.send({"type": "done", "ok": False})
+            return True
+        finally:
+            # 任何异常（asr.stop/send 抛错）也必须复位，否则之后每次 start 都在
+            # start_session 的 stopping 分支被直接拒绝：浮窗不出现、快捷键失效。
             with session.lock:
                 session.stopping = False
-            return True
-        text = "".join(finals).strip()
-        log.info("识别结果: %r (已即时提交 %d 句)", text, committed)
-        remaining = finals[committed:]
-        rem_text = "".join(remaining).strip()
-        if not finals:
-            # 服务端未返回 final（如刚起流即停止）：用累积 interim 兜底，避免丢字
-            rem_text = (session.last_interim_text or "").strip()
-            text = rem_text
-        session.last_interim_text = ""
-        if beep:
-            _play_beep(BEEP_STOP)
-        if rem_text:
-            if session.drafting:
-                # 草稿模式：剩余文本进草稿（不上屏）
-                self._draft_send({"type": "text", "mode": "final", "text": rem_text})
-            else:
-                self._commit_text(session, rem_text)   # 自动润色开启时先润色再上屏
-                # 等润色上屏后再发 done：done 会让引擎复位 recording，若先发，
-                # 用户立刻开始下一轮录音时旧句会落到新窗口
-                session.polish_idle.wait(timeout=llm_polish.DEFAULT_TIMEOUT + 3)
-        if clipboard_output:
-            session.polish_idle.wait(timeout=llm_polish.DEFAULT_TIMEOUT + 3)
-            with session.lock:
-                clipboard_text = "".join(session.clipboard_parts).strip()
-            if clipboard_text:
-                self._osd_send({"type": "clipboard", "text": clipboard_text,
-                                "message": "已复制到剪贴板"})
-                log.info("剪贴板结果: %r", clipboard_text)
-            session.send({"type": "preedit", "text": ""})
-            session.send({"type": "done", "ok": bool(clipboard_text)})
-        elif rem_text:
-            session.send({"type": "preedit", "text": ""})
-            session.send({"type": "done", "ok": True})
-        elif text:
-            session.send({"type": "preedit", "text": ""})
-            session.send({"type": "done", "ok": True})
-        else:
-            session.send({"type": "preedit", "text": ""})
-            session.send({"type": "done", "ok": False})
-        with session.lock:
-            session.stopping = False
-        return True
 
     def cancel_session(self, session):
         with session.lock:

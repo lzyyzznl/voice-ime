@@ -48,14 +48,14 @@ Linux 桌面上按住 Ctrl+Alt 说话，松开即出字，文字直接落在光�
     cat ~/workspace/voice-ime/VERSION 2>/dev/null \
       || { [ -d ~/workspace/voice-ime ] && echo "旧版(无 VERSION 文件)" || echo "全新安装"; }
 - 输出「全新安装」→ 第 5 步必须问用户要密钥。
-- 输出「旧版(无 VERSION 文件)」或旧版本号（如 2026.11.21.1）→ 更新：第 5 步跳过，完成后告诉用户从哪个版本升到 2026.11.21.2。
+- 输出「旧版(无 VERSION 文件)」或旧版本号（如 2026.11.21.2）→ 更新：第 5 步跳过，完成后告诉用户从哪个版本升到 2026.12.03.1。
 
 【第 3 步：下载、校验、覆盖代码】（安装包内这份文档的下载链接与 MD5 可能滞后一版；以聊天里给的引导词为准）
 安装目录必须是 ~/workspace/voice-ime（引擎日志路径在编译时写死在这个位置，装到别处只是丢掉引擎日志，功能不受影响）。
     mkdir -p ~/workspace && cd ~/workspace
-    curl -sL -o /tmp/voice-ime.zip 'https://ida.zte.com.cn/zte-paas-lcap-demobff/zte-paas-lcap-demoapi/v1/app/file/uncheck/encryptDownload?fileKey=0ae7edee-e94e-456a-83ad-95f2fa8f8b0a&fileName=voice-ime-2026.11.21.2.zip&encryptEnable=false&securityLevel=null'
+    curl -sL -o /tmp/voice-ime.zip 'https://ida.zte.com.cn/zte-paas-lcap-demobff/zte-paas-lcap-demoapi/v1/app/file/uncheck/encryptDownload?fileKey=bac13c0e-4e7c-478a-a8d5-5eb96e7280e2&fileName=voice-ime-2026.12.03.1.zip&encryptEnable=false&securityLevel=null'
     md5sum /tmp/voice-ime.zip
-MD5 必须是 8eb444a8451c6c97f790653b6c45aa8f，不一致就重新下载。
+MD5 必须是 20d3c18e4f61f36118d4de2dbdea1a38，不一致就重新下载。
     [ -f ~/workspace/voice-ime/config.json ] && cp -a ~/workspace/voice-ime/config.json ~/workspace/config.json.bak.$(date +%Y%m%d%H%M)
     unzip -q -o /tmp/voice-ime.zip -d ~/workspace
     cd ~/workspace/voice-ime && chmod +x install.sh service.sh *.py && cat VERSION
@@ -119,7 +119,7 @@ MD5 必须是 8eb444a8451c6c97f790653b6c45aa8f，不一致就重新下载。
 
 【第 8 步：回报】
 - 全新安装报：安装目录、VERSION、两个服务是否 active、配置台地址、密钥写入长度、用户实测是否成功上屏。
-- 更新报：从哪个版本升到 2026.11.21.2、服务是否全部 active 且刚重启、有没有残留报错、用户实测是否成功上屏。
+- 更新报：从哪个版本升到 2026.12.03.1、服务是否全部 active 且刚重启、有没有残留报错、用户实测是否成功上屏。
 ```
 
 ## 识别引擎与密钥
